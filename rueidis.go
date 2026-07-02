@@ -120,7 +120,8 @@ type ClientOption struct {
 	SendToReplicas func(cmd Completed) bool
 
 	// AuthCredentialsFn allows for setting the AUTH username and password dynamically on each connection attempt to
-	// support rotating credentials
+	// support rotating credentials. It is also re-invoked to refresh short-lived credentials on a live connection
+	// when the returned AuthCredentials.RefreshBefore is non-zero.
 	AuthCredentialsFn func(AuthCredentialsContext) (AuthCredentials, error)
 
 	// RetryDelay is the function that returns the delay that should be used before retrying the attempt.
@@ -483,6 +484,14 @@ type AuthCredentialsContext struct {
 type AuthCredentials struct {
 	Username string
 	Password string
+	// RefreshBefore, when non-zero, schedules the connection to re-invoke
+	// AuthCredentialsFn and re-AUTH itself at this instant. Set it to
+	// (token expiry - safety margin) to keep a connection authenticated with
+	// short-lived cloud credentials (e.g. Microsoft Entra ID or AWS IAM tokens).
+	// The re-AUTH is sent on the existing connection, so the RESP version and
+	// client-side-caching tracking state are preserved. If AuthCredentialsFn or
+	// the AUTH command fails, the connection is closed and reconnected.
+	RefreshBefore time.Time
 }
 
 // NewClient uses ClientOption to initialize the Client for both a cluster client and a single client.

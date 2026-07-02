@@ -679,6 +679,104 @@ availability_zone:us-west-1a
 		n1.Close()
 		n2.Close()
 	})
+	t.Run("Auth Credentials Refresh", func(t *testing.T) {
+		n1, n2 := net.Pipe()
+		mock := &redisMock{buf: bufio.NewReader(n2), conn: n2, t: t}
+		var calls int32
+		refreshed := make(chan struct{})
+		go func() {
+			mock.Expect("HELLO", "3", "AUTH", "ua", "pa", "SETNAME", "cn").
+				Reply(slicemsg(
+					'%',
+					[]RedisMessage{
+						strmsg('+', "proto"),
+						{typ: ':', intlen: 3},
+					},
+				))
+			mock.Expect("CLIENT", "TRACKING", "ON", "OPTIN").ReplyString("OK")
+			mock.Expect("SELECT", "1").ReplyString("OK")
+			mock.Expect("CLIENT", "SETINFO", "LIB-NAME", LibName).ReplyError("UNKNOWN COMMAND")
+			mock.Expect("CLIENT", "SETINFO", "LIB-VER", LibVer).ReplyError("UNKNOWN COMMAND")
+			// first refresh re-invokes the callback and re-AUTHs with the new credentials
+			mock.Expect("AUTH", "ua2", "pa2").ReplyString("OK")
+			// second refresh proves the timer reschedules itself from the returned RefreshBefore
+			mock.Expect("AUTH", "ua3", "pa3").ReplyString("OK")
+			close(refreshed)
+		}()
+		p, err := newPipe(context.Background(), func(ctx context.Context) (net.Conn, error) { return n1, nil }, &ClientOption{
+			SelectDB: 1,
+			AuthCredentialsFn: func(context AuthCredentialsContext) (AuthCredentials, error) {
+				switch atomic.AddInt32(&calls, 1) {
+				case 1:
+					return AuthCredentials{Username: "ua", Password: "pa", RefreshBefore: time.Now().Add(20 * time.Millisecond)}, nil
+				case 2:
+					return AuthCredentials{Username: "ua2", Password: "pa2", RefreshBefore: time.Now().Add(20 * time.Millisecond)}, nil
+				default:
+					return AuthCredentials{Username: "ua3", Password: "pa3"}, nil // no RefreshBefore -> stop
+				}
+			},
+			ClientName: "cn",
+		})
+		if err != nil {
+			t.Fatalf("pipe setup failed: %v", err)
+		}
+		select {
+		case <-refreshed:
+		case <-time.After(time.Second):
+			t.Fatal("did not receive the refreshed AUTH commands in time")
+		}
+		if n := atomic.LoadInt32(&calls); n != 3 {
+			t.Fatalf("AuthCredentialsFn should have been called 3 times, got %d", n)
+		}
+		go func() { mock.Expect("PING").ReplyString("OK") }()
+		p.Close()
+		mock.Close()
+		n1.Close()
+		n2.Close()
+	})
+	t.Run("Auth Credentials Refresh Error", func(t *testing.T) {
+		n1, n2 := net.Pipe()
+		mock := &redisMock{buf: bufio.NewReader(n2), conn: n2, t: t}
+		go func() {
+			mock.Expect("HELLO", "3", "AUTH", "ua", "pa", "SETNAME", "cn").
+				Reply(slicemsg(
+					'%',
+					[]RedisMessage{
+						strmsg('+', "proto"),
+						{typ: ':', intlen: 3},
+					},
+				))
+			mock.Expect("CLIENT", "TRACKING", "ON", "OPTIN").ReplyString("OK")
+			mock.Expect("SELECT", "1").ReplyString("OK")
+			mock.Expect("CLIENT", "SETINFO", "LIB-NAME", LibName).ReplyError("UNKNOWN COMMAND")
+			mock.Expect("CLIENT", "SETINFO", "LIB-VER", LibVer).ReplyError("UNKNOWN COMMAND")
+		}()
+		var calls int32
+		p, err := newPipe(context.Background(), func(ctx context.Context) (net.Conn, error) { return n1, nil }, &ClientOption{
+			SelectDB: 1,
+			AuthCredentialsFn: func(context AuthCredentialsContext) (AuthCredentials, error) {
+				if atomic.AddInt32(&calls, 1) == 1 { // succeed on the initial handshake
+					return AuthCredentials{Username: "ua", Password: "pa", RefreshBefore: time.Now().Add(20 * time.Millisecond)}, nil
+				}
+				return AuthCredentials{}, fmt.Errorf("refresh failure") // fail on refresh
+			},
+			ClientName: "cn",
+		})
+		if err != nil {
+			t.Fatalf("pipe setup failed: %v", err)
+		}
+		// the failing refresh must close the connection so the pool reconnects
+		deadline := time.Now().Add(time.Second)
+		for p.Error() == nil {
+			if time.Now().After(deadline) {
+				t.Fatal("pipe was not closed after the refresh failed")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		mock.Close()
+		n1.Close()
+		n2.Close()
+	})
 	t.Run("With DisableClientSetInfo", func(t *testing.T) {
 		n1, n2 := net.Pipe()
 		mock := &redisMock{buf: bufio.NewReader(n2), conn: n2, t: t}

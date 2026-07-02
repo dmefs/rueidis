@@ -82,6 +82,7 @@ type pipe struct {
 	r2p             *r2p
 	pingTimer       *time.Timer // timer for background ping
 	lftmTimer       *time.Timer // lifetime timer
+	authReExecTimer *time.Timer // timer for AUTH credentials refresh
 	info            map[string]RedisMessage
 	timeout         time.Duration
 	pinggap         time.Duration
@@ -149,6 +150,7 @@ func _newPipe(ctx context.Context, connFn func(context.Context) (net.Conn, error
 
 	username := option.Username
 	password := option.Password
+	var authRefreshBefore time.Time
 	if option.AuthCredentialsFn != nil {
 		authCredentialsContext := AuthCredentialsContext{
 			Address: conn.RemoteAddr(),
@@ -160,6 +162,7 @@ func _newPipe(ctx context.Context, connFn func(context.Context) (net.Conn, error
 		}
 		username = authCredentials.Username
 		password = authCredentials.Password
+		authRefreshBefore = authCredentials.RefreshBefore
 	}
 
 	helloCmd := []string{"HELLO", "3"}
@@ -372,6 +375,9 @@ func _newPipe(ctx context.Context, connFn func(context.Context) (net.Conn, error
 		if p.timeout > 0 && p.pinggap > 0 {
 			p.backgroundPing()
 		}
+		if option.AuthCredentialsFn != nil && !authRefreshBefore.IsZero() {
+			p.backgroundAuth(option.AuthCredentialsFn, conn.RemoteAddr(), authRefreshBefore)
+		}
 		if p.onInvalidations != nil || option.AlwaysPipelining {
 			p.background()
 		}
@@ -397,6 +403,9 @@ func (p *pipe) _exit(err error) {
 	atomic.CompareAndSwapInt32(&p.state, 1, 2) // stop accepting new requests
 	_ = p.conn.Close()                         // force both read & write goroutine to exit
 	p.StopTimer()
+	if p.authReExecTimer != nil {
+		p.authReExecTimer.Stop()
+	}
 	p.clhks.Load().(func(error))(err)
 }
 
@@ -741,6 +750,65 @@ func (p *pipe) backgroundPing() {
 		}
 		if err != nil && err != ErrClosing {
 			p._exit(err)
+		}
+	})
+}
+
+// backgroundAuth schedules a timer to re-invoke the AuthCredentialsFn and
+// re-AUTH the live connection before the current credentials expire. It is
+// activated when AuthCredentialsFn returns a non-zero AuthCredentials.RefreshBefore
+// and reschedules itself from each subsequent RefreshBefore.
+func (p *pipe) backgroundAuth(fn func(AuthCredentialsContext) (AuthCredentials, error), addr net.Addr, at time.Time) {
+	var mu sync.Mutex
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	p.authReExecTimer = time.AfterFunc(time.Until(at), func() {
+		mu.Lock()
+		defer mu.Unlock()
+
+		if p.Error() != nil || atomic.LoadInt32(&p.blcksig) != 0 {
+			return
+		}
+		cred, err := fn(AuthCredentialsContext{Address: addr})
+		if err != nil {
+			p._exit(err) // force reconnect so a fresh handshake re-auths from scratch
+			return
+		}
+		// mirror the username/password logic used to build the init HELLO
+		var authCmd cmds.Completed
+		switch {
+		case cred.Password != "" && cred.Username == "":
+			authCmd = cmds.NewCompleted([]string{"AUTH", "default", cred.Password})
+		case cred.Username != "":
+			authCmd = cmds.NewCompleted([]string{"AUTH", cred.Username, cred.Password})
+		default:
+			// no credentials to send; just reschedule the next refresh if asked
+			if p.Error() == nil && !cred.RefreshBefore.IsZero() {
+				p.authReExecTimer.Reset(time.Until(cred.RefreshBefore))
+			}
+			return
+		}
+		ch := make(chan error, 1)
+		go func() { ch <- p.Do(context.Background(), authCmd).Error() }()
+		if p.timeout > 0 {
+			tm := time.NewTimer(p.timeout)
+			select {
+			case <-tm.C:
+				err = os.ErrDeadlineExceeded
+			case err = <-ch:
+				tm.Stop()
+			}
+		} else {
+			err = <-ch
+		}
+		if err != nil && err != ErrClosing {
+			p._exit(err) // close so the pool reconnects and re-auths from scratch
+			return
+		}
+		if p.Error() == nil && !cred.RefreshBefore.IsZero() {
+			p.authReExecTimer.Reset(time.Until(cred.RefreshBefore)) // reschedule the next refresh
 		}
 	})
 }
@@ -1854,6 +1922,9 @@ func (p *pipe) Close() {
 	atomic.AddInt32(&p.blcksig, -1)
 	if p.pingTimer != nil {
 		p.pingTimer.Stop()
+	}
+	if p.authReExecTimer != nil {
+		p.authReExecTimer.Stop()
 	}
 	if p.conn != nil {
 		p.conn.Close()
