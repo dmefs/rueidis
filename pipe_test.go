@@ -722,7 +722,7 @@ availability_zone:us-west-1a
 		}
 		select {
 		case <-refreshed:
-		case <-time.After(time.Second):
+		case <-time.After(5 * time.Second):
 			t.Fatal("did not receive the refreshed AUTH commands in time")
 		}
 		if n := atomic.LoadInt32(&calls); n != 3 {
@@ -766,13 +766,68 @@ availability_zone:us-west-1a
 			t.Fatalf("pipe setup failed: %v", err)
 		}
 		// the failing refresh must close the connection so the pool reconnects
-		deadline := time.Now().Add(time.Second)
+		deadline := time.Now().Add(5 * time.Second)
 		for p.Error() == nil {
 			if time.Now().After(deadline) {
 				t.Fatal("pipe was not closed after the refresh failed")
 			}
 			time.Sleep(time.Millisecond)
 		}
+		mock.Close()
+		n1.Close()
+		n2.Close()
+	})
+	t.Run("Auth Credentials Refresh Skipped While Blocked", func(t *testing.T) {
+		n1, n2 := net.Pipe()
+		mock := &redisMock{buf: bufio.NewReader(n2), conn: n2, t: t}
+		var calls int32
+		authed := make(chan struct{})
+		go func() {
+			mock.Expect("HELLO", "3", "AUTH", "ua", "pa", "SETNAME", "cn").
+				Reply(slicemsg(
+					'%',
+					[]RedisMessage{
+						strmsg('+', "proto"),
+						{typ: ':', intlen: 3},
+					},
+				))
+			mock.Expect("CLIENT", "TRACKING", "ON", "OPTIN").ReplyString("OK")
+			mock.Expect("SELECT", "1").ReplyString("OK")
+			mock.Expect("CLIENT", "SETINFO", "LIB-NAME", LibName).ReplyError("UNKNOWN COMMAND")
+			mock.Expect("CLIENT", "SETINFO", "LIB-VER", LibVer).ReplyError("UNKNOWN COMMAND")
+			mock.Expect("AUTH", "ua2", "pa2").ReplyString("OK")
+			close(authed)
+		}()
+		p, err := newPipe(context.Background(), func(ctx context.Context) (net.Conn, error) { return n1, nil }, &ClientOption{
+			SelectDB: 1,
+			AuthCredentialsFn: func(context AuthCredentialsContext) (AuthCredentials, error) {
+				if atomic.AddInt32(&calls, 1) == 1 {
+					return AuthCredentials{Username: "ua", Password: "pa", RefreshBefore: time.Now()}, nil
+				}
+				return AuthCredentials{Username: "ua2", Password: "pa2"}, nil // no RefreshBefore -> stop
+			},
+			ClientName: "cn",
+		})
+		if err != nil {
+			t.Fatalf("pipe setup failed: %v", err)
+		}
+		// Pretend a blocking/streaming command holds the connection when the timer fires.
+		atomic.AddInt32(&p.blcksig, 1)
+		// Wait past the first fire (floored to minAuthRefreshInterval): the refresh must
+		// be skipped, not permanently lost. AuthCredentialsFn must not be re-invoked yet.
+		time.Sleep(minAuthRefreshInterval + 500*time.Millisecond)
+		if n := atomic.LoadInt32(&calls); n != 1 {
+			t.Fatalf("AuthCredentialsFn must not run while blocked, got %d calls", n)
+		}
+		// Unblock: the retry must eventually re-AUTH rather than give up forever.
+		atomic.AddInt32(&p.blcksig, -1)
+		select {
+		case <-authed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("refresh was not retried after the connection became idle")
+		}
+		go func() { mock.Expect("PING").ReplyString("OK") }()
+		p.Close()
 		mock.Close()
 		n1.Close()
 		n2.Close()

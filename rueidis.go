@@ -491,6 +491,8 @@ type AuthCredentials struct {
 	// The re-AUTH is sent on the existing connection, so the RESP version and
 	// client-side-caching tracking state are preserved. If AuthCredentialsFn or
 	// the AUTH command fails, the connection is closed and reconnected.
+	// A RefreshBefore in the past triggers a refresh as soon as possible, but the
+	// effective delay is floored at one second to avoid a tight refresh loop.
 	RefreshBefore time.Time
 }
 

@@ -764,11 +764,18 @@ func (p *pipe) backgroundAuth(fn func(AuthCredentialsContext) (AuthCredentials, 
 	mu.Lock()
 	defer mu.Unlock()
 
-	p.authReExecTimer = time.AfterFunc(time.Until(at), func() {
+	p.authReExecTimer = time.AfterFunc(authRefreshDelay(at), func() {
 		mu.Lock()
 		defer mu.Unlock()
 
-		if p.Error() != nil || atomic.LoadInt32(&p.blcksig) != 0 {
+		if p.Error() != nil {
+			return // pipe is dead; the pool will reconnect and re-auth from scratch
+		}
+		// Skip while a blocking or streaming command holds the connection (as
+		// backgroundPing does), but keep the timer alive so the refresh is never
+		// permanently lost: retry shortly, then pick up the real schedule once idle.
+		if atomic.LoadInt32(&p.blcksig) != 0 {
+			p.authReExecTimer.Reset(minAuthRefreshInterval)
 			return
 		}
 		cred, err := fn(AuthCredentialsContext{Address: addr})
@@ -786,7 +793,7 @@ func (p *pipe) backgroundAuth(fn func(AuthCredentialsContext) (AuthCredentials, 
 		default:
 			// no credentials to send; just reschedule the next refresh if asked
 			if p.Error() == nil && !cred.RefreshBefore.IsZero() {
-				p.authReExecTimer.Reset(time.Until(cred.RefreshBefore))
+				p.authReExecTimer.Reset(authRefreshDelay(cred.RefreshBefore))
 			}
 			return
 		}
@@ -808,9 +815,22 @@ func (p *pipe) backgroundAuth(fn func(AuthCredentialsContext) (AuthCredentials, 
 			return
 		}
 		if p.Error() == nil && !cred.RefreshBefore.IsZero() {
-			p.authReExecTimer.Reset(time.Until(cred.RefreshBefore)) // reschedule the next refresh
+			p.authReExecTimer.Reset(authRefreshDelay(cred.RefreshBefore)) // reschedule the next refresh
 		}
 	})
+}
+
+// minAuthRefreshInterval floors every scheduled AUTH refresh delay so that a
+// RefreshBefore in the past or a broken AuthCredentialsFn cannot spin the timer
+// into a tight loop of AUTH commands. It is also used as the retry interval when
+// a refresh is skipped because a blocking/streaming command is in flight.
+const minAuthRefreshInterval = time.Second
+
+func authRefreshDelay(at time.Time) time.Duration {
+	if d := time.Until(at); d > minAuthRefreshInterval {
+		return d
+	}
+	return minAuthRefreshInterval
 }
 
 func (p *pipe) handlePush(values []RedisMessage) (reply bool, unsubscribe bool) {
